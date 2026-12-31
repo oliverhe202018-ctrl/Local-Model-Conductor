@@ -1,0 +1,2 @@
+# Keep every recovery-package file byte-exact so manifest.sha256 stays verifiable on any checkout.
+* text eol=lf

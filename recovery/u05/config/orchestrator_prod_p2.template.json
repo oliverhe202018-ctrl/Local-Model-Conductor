@@ -1,0 +1,142 @@
+{
+  "_template_notes": [
+    "U05 recovery template. Replace {{PLACEHOLDERS}} before deployment.",
+    "Never commit a filled copy containing swap_api_key or operator_token.",
+    "Production tier remains 256K; do not reduce ctx below 262144."
+  ],
+  "service": {
+    "host": "127.0.0.1",
+    "port": 19090,
+    "usage_port": 19091,
+    "db": "{{PROD_ROOT}}\\orchestrator.db",
+    "log_dir": "{{PROD_ROOT}}\\logs",
+    "state_file": "{{PROD_ROOT}}\\logs\\coordinator_state.json",
+    "gate_lifecycle_log": "{{PROD_ROOT}}\\logs\\gate_lifecycle.jsonl",
+    "requests_log": "{{PROD_ROOT}}\\logs\\llm_requests.jsonl",
+    "usage_db": "{{PROD_ROOT}}\\usage\\usage.db",
+    "usage_enabled": true
+  },
+  "gpu": {
+    "min_free_for_llm_mb": 12800,
+    "min_free_for_video_mb": 14000,
+    "release_timeout_s": 90,
+    "poll_s": 0.5
+  },
+  "llm": {
+    "mode": "llama_swap",
+    "manage_swap": true,
+    "swap_exe": "{{SWAP_EXE}}",
+    "swap_config": "{{PROD_ROOT}}\\config\\llama-swap-prod.yaml",
+    "swap_api_key": "{{SWAP_API_KEY}}",
+    "gateway_port": 19013,
+    "gate_port": 19012,
+    "public_gate_port": 19000,
+    "upstream_port": 19140,
+    "model": "local-coder",
+    "upstream_model": "qwen4-35b-256k",
+    "active_tier": "abliterated_vision256k",
+    "start_timeout_s": 300,
+    "load_timeout_s": 600,
+    "park_timeout_s": 180,
+    "park_settle_s": 5,
+    "request_timeout_s": 900,
+    "request_deadline_s": 1800,
+    "drain_cap_s": 300,
+    "read_slice_s": 2,
+    "upstream_connect_timeout_s": 60,
+    "unload_timeout_s": 90,
+    "kv_dir": "{{KV_ROOT}}\\round01",
+    "seppia_exe": "{{SEPPIA_EXE}}",
+    "seppia_model": "{{A0_MODEL_GGUF}}",
+    "drafter_path": "{{DRAFTER_PATH}}",
+    "ctx": 262144,
+    "idle": {
+      "enabled": false,
+      "auto_load": true,
+      "keep_resident": true,
+      "startup_policy": "on_demand",
+      "idle_s": 1800,
+      "tick_s": 2.0,
+      "cold_wait_budget_s": 60,
+      "park": true,
+      "park_settle_s": 5,
+      "release_broker": true,
+      "min_idle_s": 30,
+      "max_idle_s": 86400
+    },
+    "direct_port": 19140,
+    "log_out": "{{PROD_ROOT}}\\logs\\llama-swap.out.log",
+    "log_err": "{{PROD_ROOT}}\\logs\\llama-swap.err.log",
+    "tiers": {
+      "256k": {
+        "model": "qwen4-35b-256k",
+        "upstream_port": 19140,
+        "ctx": 262144,
+        "kv_dir": "{{KV_ROOT}}\\round01",
+        "kv_disk_budget": "24gb",
+        "max_slot_file_gib": 0.91,
+        "label": "Qwen4 Code 256K",
+        "supports_vision": false,
+        "modalities": ["text"]
+      },
+      "512k": {
+        "model": "qwen4-35b-512k",
+        "upstream_port": 19141,
+        "ctx": 524288,
+        "kv_dir": "{{KV_ROOT}}\\512",
+        "kv_disk_budget": "12gb",
+        "max_slot_file_gib": 1.82,
+        "label": "Qwen4 Ultra 512K",
+        "supports_vision": false,
+        "modalities": ["text"]
+      },
+      "vision256k": {
+        "model": "qwen4-35b-vision-256k",
+        "upstream_port": 19150,
+        "ctx": 262144,
+        "kv_dir": "{{VISION_KV_ROOT}}\\mm01",
+        "kv_disk_budget": "12gb",
+        "max_slot_file_gib": 0.91,
+        "label": "Qwen4 Vision 256K",
+        "supports_vision": true,
+        "modalities": ["text", "image"],
+        "vision_encoder_quant": "int8",
+        "vram_budget": "auto",
+        "kv_grow": "on",
+        "prefill_chunk": 2048,
+        "mmproj_path": "{{MMPROJ_PATH}}",
+        "mmproj_sha256": "{{MMPROJ_SHA256}}"
+      },
+      "abliterated_vision256k": {
+        "model": "qwen4-abliterated-vision-256k",
+        "upstream_port": 19151,
+        "ctx": 262144,
+        "kv_dir": "{{VISION_KV_ROOT}}\\ablit_vision256k",
+        "kv_disk_budget": "12gb",
+        "max_slot_file_gib": 0.91,
+        "label": "Qwen4 Abliterated Vision 256K",
+        "supports_vision": true,
+        "modalities": ["text", "image"],
+        "vision_encoder_quant": "int8",
+        "drafter": "dflash2",
+        "vram_budget": "auto",
+        "kv_grow": "on",
+        "prefill_chunk": 2048,
+        "mmproj_path": "{{MMPROJ_PATH}}",
+        "mmproj_sha256": "{{MMPROJ_SHA256}}"
+      }
+    }
+  },
+  "video": {
+    "port": 8296,
+    "log_out": "{{PROD_ROOT}}\\logs\\tela.out.log",
+    "log_err": "{{PROD_ROOT}}\\logs\\tela.err.log"
+  },
+  "reservation": {
+    "ttl_s": 1800,
+    "enforce_unload": true,
+    "watch_interval_s": 2.0,
+    "drain_cap_s": 300,
+    "operator_token": "{{OPERATOR_TOKEN}}"
+  }
+}
