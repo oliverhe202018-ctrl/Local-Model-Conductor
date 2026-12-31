@@ -1,13 +1,13 @@
 # U05 · 恢复包说明（可复现冷启动）
 
 工作目录：`D:\project\本地模型管理\round_u05_control_plane_recovery\`
-恢复包根：`recovery\`（19 个文件 + `manifest.sha256`；U05.1 新增 Responses 兼容层与应急路径）
+恢复包根：`recovery\`（20 个文件 + `manifest.sha256`；U05.1 新增 Responses 兼容层与应急路径，U05.2 新增应急兜底与 `restore_full_control_plane.ps1`）
 
 ## 1. 包结构
 
 ```
 recovery/
-  manifest.sha256                      # 19 个文件的 SHA256 清单（不含自身）
+  manifest.sha256                      # 20 个文件的 SHA256 清单（不含自身）
   requirements.lock                    # CPython 3.12 / 零第三方 Python 依赖 / PowerShell 5.1+
   run_coordinator_v2.py                # Coordinator 入口
   usage_api.py                         # 19091 只读用量查询 API
@@ -28,6 +28,7 @@ recovery/
     llama_swap_start.ps1               # llama-swap v275 幂等 detached 启动（不加载模型）
     ensure_openwebui_3001.ps1          # 复用 E:\openwebui_prod\launch_open_webui.ps1
     emergency_recover.ps1              # U05.1 新实现：独立应急恢复（不杀健康进程，幂等）
+    restore_full_control_plane.ps1     # U05.2 新增：从 emergency_gateway 兜底恢复完整 Coordinator/GateV2
   config/
     orchestrator_prod_p2.template.json # 生产配置模板（{{PROD_ROOT}} / {{SWAP_API_KEY}} / {{OPERATOR_TOKEN}} …）
     llama-swap-prod.template.yaml      # llama-swap 生产模板（4 档、256K、--kv-host-budget auto）
@@ -38,7 +39,7 @@ recovery/
 | 文件 | 作用 |
 |---|---|
 | `tests\run_isolated_tests.py` | 16 项隔离契约测试（动态端口 + mock 后端；不接触生产端口） |
-| `tests\run_u051_tests.py` | 11 项 U05.1 专项测试（Responses / CUDA / usage / 应急路径） |
+| `tests\run_u051_tests.py` | 12 项 U05.1/U05.2 专项测试（Responses 含不截断 / CUDA / usage / 应急路径） |
 | `tests\mock_llama_swap.py` | mock llama-swap + 双 tier Seppia 后端（可注入 503、慢 SSE、4 路并发观测） |
 | `tests\test_prod_config_compat.py` | 真实生产 `orchestrator_prod_p2.json` 脱敏副本只读兼容测试 |
 | `tests\test_real_backend_compat.py` | 隔离控制面连接真实 llama-swap/Seppia 的兼容与接管测试 |
@@ -110,19 +111,20 @@ Get-Content manifest.sha256 | ForEach-Object {
 | `control_plane/__init__.py` | `1548250b549f78ab7e8724a6999fd612f8f09baa372d320c930e15080123817c` |
 | `control_plane/common.py` | `14a32fd681419c5d032d2e31ba6014c36ae63a2a37fd49c2d170070d143372d7` |
 | `control_plane/coordinator.py` | `e88e1ab15ba87c581fe59bd60badcc4f56a9246a1526914f393ed87f0f962ecd` |
-| `control_plane/gate_v2.py` | `c2ce0839da7c2ea4f86c509d8188af968116b23a847085f1fed810995d35f638` |
-| `control_plane/responses_compat.py` | `0ab9238033e62126307a8808b2eabd8f22f1b850d9f9a8ee7b2496fa3d48214d` |
+| `control_plane/gate_v2.py` | `f4809304f5e107e8d201d77c9eaf8fee76c2cd9f8fdaaf407d661cd1df697d91` |
+| `control_plane/responses_compat.py` | `21736b288f664aa953ae8d42074b29b5caea0f1265155c487e8cf005237bca2b` |
 | `control_plane/usage_recorder.py` | `1fa20ba65a59c0dab13f35980f32800750d467ae62c7bc01e2340064a11a03f9` |
-| `emergency/emergency_gateway.py` | `166ba9670eccc634b812a89146aa05d8d70800a2cc1cb4cb554095227ece44e4` |
+| `emergency/emergency_gateway.py` | `1ff3293fa39170260e60ce1c53835176507cdd38317901c5820bb49d4349de14` |
 | `requirements.lock` | `3621e5cfec1924c0f22bf4bb18450743cdb49259d1fed875b53b6f09b9041adb` |
 | `run_coordinator_v2.py` | `e431f5562a2a5591114d99493e6e3073250564f74a90f4918071b20b554979fd` |
-| `scripts/ensure_base_services.ps1` | `062b8a9eee22fc3c81904fb02e919f2fc7480fafa26edefbfcac97becd7f2428` |
+| `scripts/ensure_base_services.ps1` | `b3e0218ea5e0e71eb132352c1a8f9ae386db3cf9a698d038513a81079a03df91` |
 | `scripts/ensure_openwebui_3001.ps1` | `a626e731ddd32840a70fd690785cfefbbf068cd240eb0b91a50a7187a6899f18` |
 | `scripts/emergency_recover.ps1` | `ea7de3e7fdba9ffedbdaff3f1043cecc34f0755ac25f0d3a5ea2621092ac3193` |
 | `scripts/launcher_common.ps1` | `7ce2f547b1b2b51c223caf7730b21748bd0570607dd27272f0279b399a070e3d` |
 | `scripts/llama_swap_start.ps1` | `f58e23d29b7fe9aa2850cd800f22ec2e004f025fc40ea5e40859a23fe62fedb8` |
-| `scripts/ONE_CLICK_START.ps1` | `cdff8325a3af8efb8f5bf564b75afaa8a20efd7778e046e62c2cc6474960bcec` |
+| `scripts/ONE_CLICK_START.ps1` | `32f06dde9daf6ce961004177d32c3b4fd371357468808dc137bc2c9bf281076e` |
 | `scripts/usage_api_start.ps1` | `81e4b52eb605ee4debc4101384721d7db69ccd5d63f8cb8b651af2e50575492b` |
+| `scripts/restore_full_control_plane.ps1` | `4a3a4c5ee813f3d0965db350928729ef56da38864c86df54bf354cf990447c33` |
 | `usage_api.py` | `a34ef2e691a238bd96820332e3bd17d342e02dd912d3679d2c063a761400959b` |
 
 ## 6. 脱敏说明

@@ -171,4 +171,29 @@ try {
 } finally {
     Release-NamedMutex -Handle $m
 }
+
+# ---------------------------------------------------------------- U05.2 emergency floor
+# Requirement: when the FULL control plane fails to come up and nothing is serving
+# 19090/19000/19012, fall back to the stateless emergency gateway so the 19000
+# inference entrypoint is restored first; the full Coordinator is repaired later
+# (scripts\restore_full_control_plane.ps1).  Only runs when the port is closed:
+# a healthy or unhealthy process already on the port is never touched.
+if ($overall -ne 0 -and -not (Test-TcpOpen -Port $apiPort -TimeoutMs 400)) {
+    Write-Output "ONE_CLICK_START: full start failed (exit=$overall) and port $apiPort is closed -> invoking emergency_recover.ps1"
+    $emScript = Join-Path $ScriptDir "emergency_recover.ps1"
+    try {
+        $emOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $emScript `
+            -ProdRoot $ProdRoot -RecoveryDir $RecoveryDir -Config $Config -Python $Python -WaitSeconds 60 2>&1
+        $emRc = $LASTEXITCODE
+        Write-Output (($emOut | Select-Object -Last 12) -join "`n")
+        if ($emRc -eq 0 -and (Test-TcpOpen -Port $apiPort -TimeoutMs 400)) {
+            Write-Output "ONE_CLICK_START: EMERGENCY_FALLBACK_ACTIVE (19000 serving via emergency_gateway; run scripts\restore_full_control_plane.ps1 to restore the full Coordinator)"
+            $overall = 0
+        } else {
+            Write-Output "ONE_CLICK_START: EMERGENCY_FALLBACK_FAILED rc=$emRc"
+        }
+    } catch {
+        Write-Output "ONE_CLICK_START: EMERGENCY_FALLBACK_FAILED $($_.Exception.Message)"
+    }
+}
 exit $overall

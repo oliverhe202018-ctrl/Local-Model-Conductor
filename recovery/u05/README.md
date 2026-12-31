@@ -64,3 +64,15 @@ window must have `inflight=0`; llama-swap 19013, Seppia 19151 and Open WebUI 300
 
 No production key, operator token, user name or absolute user path is stored here. Templates use
 `{{SWAP_API_KEY}}` / `{{OPERATOR_TOKEN}}` / `{{PROD_ROOT}}` placeholders.
+
+## U05.2 (2026-12-31) - deployed to production
+
+- control_plane/responses_compat.py: removed _clip; history notes (local_shell_call / web_search_call / compaction / unknown items / agent_message) are kept in full - no silent truncation.
+- control_plane/gate_v2.py: non-stream Responses 	ransform_json is no longer capped by the 4 MB buffer limit.
+- mergency/emergency_gateway.py: /health and /gate/health now also expose CoordinatorV2-shaped 	ier{tier} and llm{adapter,loaded,gateway_ready,inflight} (still marked mergency: true, mode: emergency_gateway) so the production watchdog accepts the emergency floor as healthy.
+- scripts/ONE_CLICK_START.ps1, scripts/ensure_base_services.ps1: when the full control plane fails to start and the API port is still closed, they automatically invoke mergency_recover.ps1 (EMERGENCY_FALLBACK_ACTIVE); healthy processes are never killed.
+- scripts/restore_full_control_plane.ps1 (new): leaves the emergency floor - only when the API port owner is mergency_gateway.py - pauses the watchdog, stops only that process, runs ONE_CLICK_START.ps1 -NoEnsureLlm, verifies the full Coordinator shape, resumes the watchdog.
+- manifest.sha256: 20 files, verified ad=[] after deployment.
+- Tests: 	ests/run_u051_tests.py 12/12 (new esponses_history_no_truncation), 	ests/test_responses_compat_unit.py 7/7 (new 
+o_truncation), new 	ests/test_emergency_fallback_isolated.py, 	ests/u052_prod_verify.py, 	ests/u052_cold_start_drill.py.
+- Production evidence lives in the working directory ound_u05_control_plane_recovery/evidence/ (not committed: contains host-specific runtime data).

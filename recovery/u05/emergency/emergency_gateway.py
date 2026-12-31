@@ -177,6 +177,20 @@ class EmergencyGateway:
             "upstream_port": self.cfg.upstream_port,
             "upstream_ok": up,
             "loaded_tier": tier,
+            # U05.2: CoordinatorV2-compatible shape (ok/state/tier/llm) so the
+            # existing production watchdog (Test-Coordinator) reports the 19000
+            # entrypoint as healthy while the full Coordinator is down and the
+            # stateless emergency floor is serving.  `emergency: true` and
+            # `mode: emergency_gateway` keep it distinguishable from the full
+            # control plane.
+            "tier": {"tier": tier or self.cfg.active_tier, "emergency": True},
+            "llm": {
+                "adapter": "llama_swap",
+                "loaded": bool(tier),
+                "gateway_ready": up,
+                "inflight": 0,
+                "emergency": True,
+            },
             "api_port": self.cfg.api_port,
             "public_port": self.cfg.public_port,
             "internal_port": self.cfg.internal_port,

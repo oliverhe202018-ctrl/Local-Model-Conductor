@@ -94,7 +94,10 @@ try {
                     -CoordinatorOnly -NoEnsureLlm -WaitSeconds $WaitSeconds 2>&1
                 $rc = $LASTEXITCODE
                 $coordOk = Test-CoordHealth
-                if ($coordOk) {
+                $emergencyActive = [bool](($out -join "`n") -match "EMERGENCY_FALLBACK_ACTIVE")
+                if ($coordOk -and $emergencyActive) {
+                    Write-LogLine "coordinator_${apiPort}_gate_${publicPort}: EMERGENCY_FALLBACK_ACTIVE (19000 served by emergency_gateway; full Coordinator down, run restore_full_control_plane.ps1)"
+                } elseif ($coordOk) {
                     Write-LogLine "coordinator_${apiPort}_gate_${publicPort}: STARTED_OK"
                 } else {
                     Write-LogLine "coordinator_${apiPort}_gate_${publicPort}: ERROR start failed rc=$rc $($out -join ' | ')"
@@ -157,5 +160,25 @@ try {
     } catch { }
 } finally {
     Release-NamedMutex -Handle $m
+}
+
+# ---------------------------------------------------------------- U05.2 emergency floor
+# Last line of defence when the delegated start still left 19090 closed.
+if ($overall -ne 0 -and -not $SkipCoordinator -and -not (Test-TcpOpen -Port $apiPort -TimeoutMs 400)) {
+    Write-Output "ensure_base_services: port $apiPort still closed -> invoking emergency_recover.ps1"
+    try {
+        $emOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "emergency_recover.ps1") `
+            -ProdRoot $ProdRoot -RecoveryDir $RecoveryDir -Config $Config -Python $Python -WaitSeconds 60 2>&1
+        $emRc = $LASTEXITCODE
+        Write-Output (($emOut | Select-Object -Last 12) -join "`n")
+        if ($emRc -eq 0 -and (Test-TcpOpen -Port $apiPort -TimeoutMs 400)) {
+            Write-Output "ensure_base_services: EMERGENCY_FALLBACK_ACTIVE (19000 serving via emergency_gateway)"
+            $overall = 0
+        } else {
+            Write-Output "ensure_base_services: EMERGENCY_FALLBACK_FAILED rc=$emRc"
+        }
+    } catch {
+        Write-Output "ensure_base_services: EMERGENCY_FALLBACK_FAILED $($_.Exception.Message)"
+    }
 }
 exit $overall

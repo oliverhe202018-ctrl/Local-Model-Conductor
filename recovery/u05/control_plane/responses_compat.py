@@ -26,6 +26,11 @@ What is adapted (request):
   * input web_search_call / tool_search_call / tool_search_output /
     local_shell_call(_output) / compaction / unknown -> assistant text notes
 
+U05.2: notes carry the FULL original text.  The U05.1 ``_clip`` helper
+truncated history items (notes at 4000 chars, shell/unknown items at 2000)
+which silently dropped valid conversation context; it has been removed and
+``test_responses_no_truncation`` asserts byte-length preservation.
+
 What is adapted (response, streaming SSE and non-streaming JSON):
   * a ``function_call`` item for a tool Codex declared as ``custom`` is
     rewritten into a ``custom_tool_call`` item; the streamed JSON arguments
@@ -99,17 +104,11 @@ def _content_to_text(content: Any) -> str:
     return "\n".join(parts)
 
 
-def _clip(text: str, limit: int = 4000) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
-
-
 def _note_message(text: str, role: str = "assistant") -> Dict[str, Any]:
     return {
         "type": "message",
         "role": role,
-        "content": [{"type": "input_text", "text": _clip(text)}],
+        "content": [{"type": "input_text", "text": text}],
     }
 
 
@@ -339,14 +338,14 @@ def _adapt_input_item(item: Any, plan: ResponsesCompatPlan) -> Any:
     if itype == "local_shell_call":
         plan.note("input_local_shell_call->note")
         action = item.get("action")
-        return _note_message(f"[local_shell_call] {_clip(_dumps(action) if not isinstance(action, str) else action, 2000)}")
+        return _note_message(f"[local_shell_call] {_dumps(action) if not isinstance(action, str) else action}")
 
     if itype == "local_shell_call_output":
         plan.note("input_local_shell_call_output->note")
         out_txt = item.get("output")
         if not isinstance(out_txt, str):
             out_txt = _dumps(out_txt)
-        return _note_message(f"[local_shell_call_output] {_clip(out_txt, 2000)}", role="user")
+        return _note_message(f"[local_shell_call_output] {out_txt}", role="user")
 
     if itype in ("compaction", "compaction_summary", "context_compaction"):
         plan.note(f"input_{itype}->note")
@@ -359,7 +358,7 @@ def _adapt_input_item(item: Any, plan: ResponsesCompatPlan) -> Any:
 
     # Unknown / unsupported item type: never let Seppia 400 on it.
     plan.note(f"input_item_{itype or 'unknown'}->note")
-    return _note_message(f"[{itype or 'item'}] {_clip(_dumps(item), 2000)}")
+    return _note_message(f"[{itype or 'item'}] {_dumps(item)}")
 
 
 # --------------------------------------------------------------------------- request

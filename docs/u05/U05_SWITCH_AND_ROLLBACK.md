@@ -207,3 +207,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$Prod\watchdog_maintenance.
 ## 6. 可选：切换前“影子验证”（需额外批准）
 
 用隔离端口（如 29090/29012/29000）+ 配置副本（`gateway_port=19013`、`tiers.abliterated_vision256k.upstream_port=19151`、`idle.enabled=false`、`manage_swap=false`、`--no-ensure-llm --no-manage-swap`）启动恢复版，验证对**真实** llama-swap 的 `/v1/models` 透传与一次极小 chat（不加载、不卸载模型）。该步骤会向生产 GPU 发 1 次极小推理，且会读取 19151 的端口状态，**未获批准不执行**。
+
+## 7. U05.2 已执行结果（2026-12-31 01:02 – 01:37）
+
+> 方案 2 已获授权并执行；本节为实际落地记录，详见 `U05_2_REPORT.md`。
+
+- 备份落点：`<Prod>\rollback\u05_2_pre_switch_20261231-010249\`（`orchestrator_prod_p2.json`、`llama-swap-prod.yaml`、`ensure_base_services.ps1`、`service_watchdog.ps1`、`watchdog_maintenance.ps1`、`watchdog_state.json`）。
+- 部署：`<Prod>\control_plane_recovery\`（20 文件，manifest `bad=[]`）+ 5 个薄 forwarder；旧 `ensure_base_services.ps1` 备份为 `<Prod>\ensure_base_services.u03.bak.ps1`。
+- 切换前后 PID：Coordinator 14024（故障演练中被杀）→ 2292 → 5872（冷启动演练）→ 27860（应急演练后 `restore_full_control_plane.ps1` 恢复）；usage_api 2864 → 23440；llama-swap 37332、Seppia 39348、Open WebUI 28788 **全程未变**。
+- 已通过：真实生产验收 7/7（`u052_prod_verify.json`）、watchdog 自动自愈 47.6 s（`u052_fault_recovery_drill.json`）、独立冷启动 15.83 s（`u052_cold_start_drill.json` → `cold_start`）、应急兜底 + 恢复完整控制面 3.36 s / 14.24 s（同文件 `emergency_floor`；隔离版 `u052_emergency_fallback_isolated.json`）。
+- 应急入口：完整启动失败且 19090 closed 时 `ONE_CLICK_START.ps1` / `ensure_base_services.ps1` 自动调用 `emergency_recover.ps1`；回到完整控制面执行 `powershell -File <Prod>\control_plane_recovery\scripts\restore_full_control_plane.ps1`。
+- 回滚说明：§5 的 R3 备份目录 `u05_pre_switch_*` 现对应 `u05_2_pre_switch_20261231-010249`；回滚后仍以恢复版提供 19000/19012/19090/19091（旧原件不可复活），模型与引擎不变。
+- 最终状态（01:37）：19090/19012/19000 = PID 27860（`LLM_ACTIVE`、`abliterated_vision256k`、256K、`loaded=true`）；19091 = 23440；19013 = 37332；19151 = 39348；3001 = 28788；watchdog 4 服务 healthy、`consecutive_recovery_failures=0`。

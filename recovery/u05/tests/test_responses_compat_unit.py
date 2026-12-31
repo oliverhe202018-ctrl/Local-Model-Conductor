@@ -261,6 +261,52 @@ def test_extract_input_text():
     return {"ok": True}
 
 
+def test_no_truncation():
+    """U05.2: history items converted to notes must keep the FULL text.
+
+    The U05.1 ``_clip`` helper cut notes at 4000 chars and shell/unknown items
+    at 2000 chars, silently dropping valid context from resumed sessions.
+    """
+    shell_action = {"type": "exec", "command": ["cmd", "/c", "echo " + ("A" * 20000)]}
+    shell_output = "B" * 30000
+    search_query = "C" * 20000
+    compaction_text = "D" * 50000
+    unknown_payload = "E" * 25000
+    agent_text = "F" * 100000
+    fn_output = "G" * 200000
+    custom_output = "H" * 150000
+    body = {
+        "model": "local-coder",
+        "stream": False,
+        "input": [
+            {"type": "local_shell_call", "call_id": "ls_1", "action": shell_action},
+            {"type": "local_shell_call_output", "call_id": "ls_1", "output": shell_output},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": search_query}},
+            {"type": "compaction", "content": [{"type": "input_text", "text": compaction_text}]},
+            {"type": "future_item_v9", "call_id": "fut_1", "payload": unknown_payload},
+            {"type": "agent_message", "author": "/root", "recipient": "/root/sub", "content": [{"type": "input_text", "text": agent_text}]},
+            {"type": "function_call_output", "call_id": "c1", "output": fn_output},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": custom_output},
+        ],
+    }
+    up, plan = adapt_responses_request(body)
+    assert up is not None and not plan.rejected
+    dumped = json.dumps(up, ensure_ascii=False)
+    assert "[truncated" not in dumped
+    for label, payload in (
+        ("local_shell_call", "A" * 20000),
+        ("local_shell_call_output", shell_output),
+        ("web_search_call", search_query),
+        ("compaction", compaction_text),
+        ("unknown_item", unknown_payload),
+        ("agent_message", agent_text),
+        ("function_call_output", fn_output),
+        ("custom_tool_call_output", custom_output),
+    ):
+        assert payload in dumped, f"{label} truncated: {len(payload)} chars lost"
+    return {"items": len(up["input"]), "max_payload_chars": len(fn_output), "all_preserved": True}
+
+
 TESTS = [
     ("request_adaptation", test_request_adaptation),
     ("rejections", test_rejections),
@@ -268,6 +314,7 @@ TESTS = [
     ("stream_rewrite", test_stream_rewrite),
     ("nonstream_rewrite", test_nonstream_rewrite),
     ("extract_input_text", test_extract_input_text),
+    ("no_truncation", test_no_truncation),
 ]
 
 

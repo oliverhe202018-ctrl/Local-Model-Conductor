@@ -289,6 +289,43 @@ def main() -> int:
 
         rec.run("responses_history_resume_and_nonstream", t_responses_history_nonstream)
 
+        # ------------------------------------------------------------ B2. history no truncation (U05.2)
+        def t_responses_history_no_truncation():
+            ensure_active()
+            big_shell = "S" * 30000
+            big_agent = "A" * 100000
+            big_unknown = "U" * 25000
+            big_search = "Q" * 20000
+            p = codex_payload("PATCH_ME", history_turns=2)
+            p["stream"] = False
+            p["input"].append({"type": "local_shell_call", "call_id": "ls_1", "action": {"type": "exec", "command": ["cmd", "/c", "echo hi"]}})
+            p["input"].append({"type": "local_shell_call_output", "call_id": "ls_1", "output": big_shell})
+            p["input"].append({"type": "future_item_v9", "call_id": "fut_1", "payload": big_unknown})
+            p["input"].append({"type": "web_search_call", "id": "ws_big", "status": "completed", "action": {"type": "search", "query": big_search}})
+            p["input"].append(
+                {
+                    "type": "agent_message",
+                    "author": "/root",
+                    "recipient": "/root/sub",
+                    "content": [{"type": "input_text", "text": big_agent}],
+                }
+            )
+            status, obj = http_json("POST", h.pub + "/v1/responses", p, timeout=30)
+            assert status == 200, (status, obj)
+            assert isinstance(obj, dict) and obj.get("output"), obj
+            last = h.mock_state()["last_responses_request"]
+            expected_min = len(big_shell) + len(big_agent) + len(big_unknown) + len(big_search)
+            assert last.get("has_truncation_marker") is False, last
+            assert last["input_chars"] >= expected_min, (last["input_chars"], expected_min)
+            return {
+                "input_len": last["input_len"],
+                "input_chars": last["input_chars"],
+                "expected_min": expected_min,
+                "truncation_marker": last.get("has_truncation_marker"),
+            }
+
+        rec.run("responses_history_no_truncation", t_responses_history_no_truncation)
+
         # ------------------------------------------------------------ C. stateful rejection
         def t_responses_reject_stateful():
             before = h.mock_state()["responses_requests_total"]

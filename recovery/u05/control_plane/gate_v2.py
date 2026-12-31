@@ -683,7 +683,12 @@ def _make_handler(gate: GateV2):
                         break
                     if first_byte_at is None:
                         first_byte_at = now()
-                    if len(chunks_buf) + len(chunk) <= buf_cap:
+                    if transform_json:
+                        # U05.2: a non-stream Responses body that needs the
+                        # custom-tool rewrite must be buffered in full; capping
+                        # it would silently truncate the JSON response.
+                        chunks_buf.extend(chunk)
+                    elif len(chunks_buf) + len(chunk) <= buf_cap:
                         chunks_buf.extend(chunk)
                     else:
                         # keep tail where SSE usage / final JSON usually lives

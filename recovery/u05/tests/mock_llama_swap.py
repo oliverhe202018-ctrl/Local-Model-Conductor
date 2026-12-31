@@ -26,6 +26,28 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 
+def responses_input_chars(req: Dict[str, Any]) -> int:
+    """Total characters of input text/output/arguments actually received."""
+    total = 0
+    for it in req.get("input") or []:
+        if not isinstance(it, dict):
+            if isinstance(it, str):
+                total += len(it)
+            continue
+        c = it.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and isinstance(p.get("text"), str):
+                    total += len(p["text"])
+        elif isinstance(c, str):
+            total += len(c)
+        for key in ("output", "arguments", "input"):
+            v = it.get(key)
+            if isinstance(v, str):
+                total += len(v)
+    return total
+
+
 class ReuseServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -448,6 +470,8 @@ def _make_gateway_handler(state: MockState):
                         else ["str"],
                         "input_len": len(req.get("input") or []),
                         "has_instructions": bool(req.get("instructions")),
+                        "input_chars": responses_input_chars(req),
+                        "has_truncation_marker": "[truncated" in raw.decode("utf-8", "replace"),
                     }
                 )
                 cuda_fail = state.cuda_fail_remaining > 0
