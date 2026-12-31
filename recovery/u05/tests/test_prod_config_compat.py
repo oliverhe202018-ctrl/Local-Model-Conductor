@@ -30,7 +30,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 U05 = HERE.parent
-RECOVERY = U05 / "recovery"
+RECOVERY = (U05 / "recovery") if (U05 / "recovery").is_dir() else U05
 PROD_CONFIG = (
     Path.home() / "Documents" / "ChatGPT" / "qwen4" / "local_ai_final_production" / "config" / "orchestrator_prod_p2.json"
 )
@@ -200,6 +200,7 @@ def main() -> int:
     if ports_before != ports_after:
         result["ok"] = False
     ev = U05 / "evidence" / "prod_config_compat.json"
+    ev.parent.mkdir(parents=True, exist_ok=True)
     ev.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 1

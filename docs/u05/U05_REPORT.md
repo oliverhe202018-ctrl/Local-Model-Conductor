@@ -2,6 +2,8 @@
 
 日期：2026-12-30　工作目录：`D:\project\本地模型管理\round_u05_control_plane_recovery\`
 
+> **U05.1 更新（2026-12-31）**：本报告记录的是 U05 阶段成果。U05.1 已补齐 Responses API 兼容、CUDA/准入互斥、usage 写入失败与关闭落盘、真实 llama-swap/Seppia 兼容、独立应急恢复路径；**生产切换仍未执行**。另经只读核查，旧 Coordinator/usage_api 已于 2026-12-31 00:22:40 不可达，当前 19000/19012/19090/19091 未监听（早于 U05.1 首条测试命令，非本轮停止）。最新状态与证据以 `docs\U05_1_REPORT.md`、`evidence\production_outage_snapshot.json`、`evidence\real_backend_compat.json` 为准。
+
 状态：**隔离重建 + 隔离验收完成（16/16 隔离契约测试 + 1 项真实生产配置只读兼容测试全通过）**；
 **生产未切换**（未停止/重启任何生产进程，未重启主机，`Qwen4FinishMigration` 仍 Disabled）。切换与回滚方案见 `U05_SWITCH_AND_ROLLBACK.md`，待批准。
 

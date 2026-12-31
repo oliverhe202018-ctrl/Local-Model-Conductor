@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 U05 = HERE.parent
-RECOVERY = U05 / "recovery"
+RECOVERY = (U05 / "recovery") if (U05 / "recovery").is_dir() else U05
 PYTHON = sys.executable
 TEST_KEY = "u05-test-swap-key-not-production"
 OP_TOKEN = "u05-test-op-token"
@@ -261,7 +261,7 @@ class Harness:
         }
         self.config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def start_mock(self):
+    def start_mock(self, unload_delay: float = 0.0):
         self.mock_out = open(self.work / "mock_llama_swap.log", "w", encoding="utf-8")
         tiers = f"qwen4-test-256k={self.tier1_port},qwen4-test-alt={self.tier2_port}"
         self.mock_proc = subprocess.Popen(
@@ -278,9 +278,14 @@ class Harness:
                 "--load-delay",
                 "0.05",
                 "--response-delay",
-                "0.30",
+                # Keep the mock response in-flight long enough that a 4-way
+                # Windows thread/HTTP start jitter cannot make one request
+                # finish before the fourth reaches the mock.
+                "0.80",
                 "--stream-delay",
                 "0.16",
+                "--unload-delay",
+                str(unload_delay),
             ],
             stdout=self.mock_out,
             stderr=subprocess.STDOUT,

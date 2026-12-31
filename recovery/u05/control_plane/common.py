@@ -1,3 +1,7 @@
+"""REIMPLEMENTED_FROM_API_CONTRACT (U05) common helpers.
+
+Not original production source; reconstructed from the live API contract.
+"""
 from __future__ import annotations
 
 import json

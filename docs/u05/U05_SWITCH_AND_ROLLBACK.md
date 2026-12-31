@@ -1,7 +1,27 @@
 # U05 · 生产切换与回滚方案（待批准，**未执行**）
 
 > 本文件只是方案。本轮**没有**停止、重启、替换任何生产进程，没有重启主机，没有改动 `Qwen4FinishMigration`（仍 Disabled）。
-> 生产当前仍是：A0 + Seppia v0.7.0 + seal2 + `--kv-host-budget auto` + 256K；Coordinator PID 36744、usage_api PID 33516、llama-swap PID 37332、Seppia PID 39348、Open WebUI PID 28788。
+> **U05.1 状态更新（2026-12-31 00:42）**：旧 Coordinator / usage_api 已于 **00:22:40** 不可达，19000/19012/19090/19091 当前未监听；llama-swap PID 37332、Seppia PID 39348、Open WebUI PID 28788 仍在线。A0 + Seppia v0.7.0 + `--kv-host-budget auto` + 256K 未变。当前不能按“旧进程仍在线”直接执行本文件第 3 节；需先确认授权并选择应急恢复或完整切换。
+
+## U05.1 补充：应急恢复路径与不可原样回滚
+
+旧 Coordinator / GateV2 / usage_api 的源码缺失，**旧进程停止后无法原样回滚**。回滚底线是：
+
+1. **应急网关（最小恢复）**：`recovery\emergency\emergency_gateway.py`，由 `recovery\scripts\emergency_recover.ps1` 拉起。它只恢复 19000/19012/19090 的推理入口，直通 llama-swap 19013，不启动/停止模型进程；支持 chat、Responses、models，并把 `local-coder` 重写到已加载/活动 tier。无 usage 记录、无 lifecycle、无 GPU yield/claim。
+2. **重建版控制面**：按本文件第 3 节启动 Coordinator/GateV2 + usage_api，接管已加载的 19151（STANDBY/ADOPT 或 ACTIVE）。
+
+应急路径隔离验证已通过：`emergency_gateway_isolated`、`emergency_recover_script_isolated`（首次 `llama_swap=noop / tier=load_via_llama_swap / gateway=started_emergency`；第二次全部 `noop`，PID 不变）。证据见 `evidence\u051_isolated_tests.json` 与 `docs\U05_1_REPORT.md`。
+
+**当前禁止动作（授权前）**：不要在 19090/19000/19012 启动任何新生产进程，不要停止 19013/19151/3001，不要修改生产配置，不要重启主机，不要启用 `Qwen4FinishMigration`。获得明确授权后再二选一执行：
+
+```powershell
+# 选项 A：应急恢复（无状态，最小变更）
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\project\本地模型管理\round_u05_control_plane_recovery\recovery\scripts\emergency_recover.ps1"
+
+# 选项 B：完整控制面切换（先备份，再按第 3 节执行；当前旧进程已不在，跳过停止旧进程步骤）
+```
+
+> 注意：生产旧进程已停止，本文件第 1 节的备份仍可做（配置/yaml/脚本未变），但第 3.4 节“停旧 PID”将取不到 PID；应直接进入第 3.5 节冷启动恢复版。执行前必须确认 `19013`/`19151`/`3001` 仍在监听，且 19090/19000/19012 无占用。
 
 ## 0. 切换对象与风险面
 

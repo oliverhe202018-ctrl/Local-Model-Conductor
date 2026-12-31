@@ -1,3 +1,8 @@
+"""REIMPLEMENTED_FROM_API_CONTRACT (U05), extended in U05.1.
+
+Not original production source.  U05.1 additions: CUDA sticky-fault recovery,
+GPU yield/claim admission mutual exclusion, and model-alias rewrite.
+"""
 from __future__ import annotations
 
 import argparse
@@ -77,6 +82,14 @@ class Coordinator:
         self.gate_port = int(self.llm_cfg.get("gate_port") or 19012)
         self.public_gate_port = int(self.llm_cfg.get("public_gate_port") or 19000)
         self.swap_api_key = str(self.llm_cfg.get("swap_api_key") or "")
+        # U05.1: allow isolated real-backend tests to inject the production
+        # swap key through the child process environment without ever writing
+        # it into an isolated config/state/log file on disk.
+        env_swap_key = os.environ.get("U05_SWAP_API_KEY")
+        if env_swap_key:
+            self.swap_api_key = env_swap_key
+            self.llm_cfg["swap_api_key"] = env_swap_key
+            self.config["llm"] = self.llm_cfg
         self.model_alias = str(self.llm_cfg.get("model") or "local-coder")
         self.upstream_model = str(self.llm_cfg.get("upstream_model") or "")
         self.swap_exe = str(self.llm_cfg.get("swap_exe") or "")
@@ -143,6 +156,9 @@ class Coordinator:
             "standby_adopted": 0,
             "manual_loads": 0,
             "manual_unloads": 0,
+            "cuda_faults": 0,
+            "cuda_recoveries": 0,
+            "upstream_down_events": 0,
         }
         self.lifecycle_enabled = bool(self.idle_cfg.get("enabled", True))
         self.lifecycle_auto_load = bool(self.idle_cfg.get("auto_load", True))
@@ -159,6 +175,16 @@ class Coordinator:
         self.last_unload: Optional[Dict[str, Any]] = None
         self.last_load: Optional[Dict[str, Any]] = None
         self.last_error = ""
+        self.last_cuda_fault: Optional[Dict[str, Any]] = None
+        self.last_cuda_recovery: Optional[Dict[str, Any]] = None
+        # U05.1 admission / unload mutual exclusion:
+        #   _unloading        -> an unload (idle / manual / recovery) is running
+        #   _admission_closed -> GPU was yielded to another workload (reservation)
+        #                        or a CUDA recovery is in progress
+        self._unloading = False
+        self._admission_closed = False
+        self._admission_reason = ""
+        self._cuda_lock = threading.Lock()
         self.broker: Optional[Dict[str, Any]] = None
         self.reservation: Optional[Dict[str, Any]] = None
         self.reservation_ttl_s = float(self.res_cfg.get("ttl_s") or 1800.0)
@@ -472,6 +498,10 @@ class Coordinator:
             blockers.append({"code": "INFLIGHT", "inflight": inflight})
         if self._reservation_active():
             blockers.append({"code": "RESERVATION", "reason": "gpu_reserved"})
+        if self._unloading:
+            blockers.append({"code": "UNLOADING"})
+        if self._admission_closed:
+            blockers.append({"code": "ADMISSION_CLOSED", "reason": self._admission_reason})
         if active and self.lifecycle_enabled and not self.lifecycle_keep_resident:
             remaining = max(0.0, self.idle_s - idle_for)
             if remaining > 0:
@@ -506,6 +536,9 @@ class Coordinator:
             "last_error": self.last_error,
             "counters": counters,
             "cold_wait_budget_s": self.cold_wait_budget_s,
+            "admission": self.admission_snapshot(),
+            "last_cuda_fault": self.last_cuda_fault,
+            "last_cuda_recovery": self.last_cuda_recovery,
         }
 
     def health_payload(self) -> Dict[str, Any]:
@@ -532,6 +565,13 @@ class Coordinator:
             "jobs": dict(self.jobs),
             "recent_events": list(self.recent_events[-12:]),
             "reservation": self.reservation_snapshot(),
+            "admission": self.admission_snapshot(),
+            "cuda": {
+                "faults": int(self.counters.get("cuda_faults", 0)),
+                "recoveries": int(self.counters.get("cuda_recoveries", 0)),
+                "last_fault": self.last_cuda_fault,
+                "last_recovery": self.last_cuda_recovery,
+            },
             "broker_token_held": bool(self.broker and not self.broker.get("free")),
             "tier": self.current_tier(),
             "loaded_tier": self.loaded_tier_snapshot(),
@@ -638,7 +678,31 @@ class Coordinator:
         return 200, {"ok": True, "lifecycle": self.lifecycle_snapshot()}
 
     # ------------------------------------------------------------------ load / unload
+    def admission_snapshot(self) -> Dict[str, Any]:
+        return {
+            "open": bool(not self._admission_closed and not self._unloading),
+            "unloading": bool(self._unloading),
+            "admission_closed": bool(self._admission_closed),
+            "reason": self._admission_reason,
+            "phase": self.phase,
+        }
+
+    def _reopen_admission(self) -> None:
+        with self._lock:
+            self._admission_closed = False
+            self._admission_reason = ""
+
     def gate_ensure_for_request(self, wait_budget: float) -> Tuple[bool, str, str]:
+        # Mutual exclusion: while a model unload / GPU yield / CUDA recovery is
+        # in progress no new chat request may be admitted (503, never forwarded
+        # to an engine that is being torn down).
+        if self._admission_closed:
+            if self._reservation_active():
+                purpose = (self.reservation or {}).get("purpose") or "external"
+                return False, "reserved", f"GPU reserved for {purpose}; LLM load blocked"
+            return False, "unloading", self._admission_reason or "LLM admission temporarily closed"
+        if self._unloading or self.phase in ("PARKING", "UNLOADING"):
+            return False, "unloading", "LLM is being unloaded; new requests are not admitted"
         if self._reservation_active():
             purpose = (self.reservation or {}).get("purpose") or "external"
             return False, "reserved", f"GPU reserved for {purpose}; LLM load blocked"
@@ -815,9 +879,17 @@ class Coordinator:
         acquired = self.op_lock.acquire(timeout=max(1.0, self.unload_timeout_s + self.park_timeout_s))
         if not acquired:
             return 409, {"ok": False, "error": "operation_in_progress"}
+        # Close new-request admission immediately after taking op_lock.  The
+        # old placement inside _unload_llm_locked left a window between the
+        # inflight check and the PARKING transition where a new chat request
+        # could still be admitted while the unload was starting.
+        with self._lock:
+            self._unloading = True
         try:
             return self._unload_llm_locked(reason=reason, manual=manual, force=force, internal=internal)
         finally:
+            with self._lock:
+                self._unloading = False
             self.op_lock.release()
 
     def _unload_llm_locked(
@@ -1087,12 +1159,18 @@ class Coordinator:
         if self._reservation_active():
             return 409, {"ok": False, "error": "reservation_exists", "reservation": self.reservation_snapshot()}
         t0 = time.monotonic()
+        # Mutual exclusion: close request admission BEFORE draining so no new
+        # chat request can enter while we drain + unload.
+        with self._lock:
+            self._admission_closed = True
+            self._admission_reason = f"gpu_yield:{purpose}"
         # Drain in-flight requests before unloading.
         deadline = time.monotonic() + float(self.res_cfg.get("drain_cap_s") or 300.0)
         while self.gate and self.gate.inflight_count() > 0 and time.monotonic() < deadline:
             time.sleep(0.1)
         inflight_left = self.gate.inflight_count() if self.gate else 0
         if inflight_left > 0:
+            self._reopen_admission()
             return 409, {
                 "ok": False,
                 "error": "inflight_requests_active",
@@ -1101,6 +1179,7 @@ class Coordinator:
         if self.state != STATE_STANDBY:
             code, res = self.unload_llm(reason=f"yield:{purpose}", manual=False, force=True, internal=True)
             if code != 200 or not res.get("ok"):
+                self._reopen_admission()
                 return 500, {"ok": False, "error": "unload_for_yield_failed", "detail": res}
         token = secrets.token_hex(16)
         rid = secrets.token_hex(8)
@@ -1149,6 +1228,7 @@ class Coordinator:
             res["claimed_by"] = owner
             claimed_view = copy.deepcopy(res)
             self.reservation = None
+        self._reopen_admission()
         if self.state == STATE_GPU_IDLE:
             self._transition(STATE_STANDBY, f"claim:{purpose}", owner="")
         self._save_state(force=True)
@@ -1169,6 +1249,7 @@ class Coordinator:
         with self._lock:
             existed = self.reservation is not None
             self.reservation = None
+        self._reopen_admission()
         if self.state == STATE_GPU_IDLE:
             self._transition(STATE_STANDBY, f"force_release:{reason}", owner="")
         self._save_state(force=True)
@@ -1178,6 +1259,125 @@ class Coordinator:
             "reason": reason,
             "reservation": self.reservation_snapshot(),
         }
+
+    # ------------------------------------------------------------------ CUDA fault / self-heal
+    def begin_cuda_fault(self, signature: str, rid: str = "") -> Dict[str, Any]:
+        """Fast, synchronous part of CUDA sticky-error handling (called by GateV2).
+
+        Closes admission immediately so no new request reaches the faulted
+        engine, records the fault and moves the state machine to PARKING.
+        """
+        with self._lock:
+            self.counters["cuda_faults"] = int(self.counters.get("cuda_faults", 0)) + 1
+            self.last_cuda_fault = {"at": now(), "signature": signature, "rid": rid}
+            self._admission_closed = True
+            self._admission_reason = f"cuda_fault_recovery:{signature}"
+        self._transition(STATE_PARKING, f"cuda_fault:{signature}")
+        return dict(self.last_cuda_fault)
+
+    def run_cuda_recovery(self, signature: str, rid: str = "") -> Dict[str, Any]:
+        """Unload the faulted engine, then reload when auto_load is enabled.
+
+        Runs in a background thread (started by GateV2) because unload+reload
+        takes tens of seconds.  Never marks the tier ACTIVE unless the reload
+        actually succeeded and the tier port is open again.
+        """
+        with self._cuda_lock:
+            unload_detail: Dict[str, Any] = {}
+            unload_ok = False
+            try:
+                code, res = self.unload_llm(
+                    reason=f"cuda_fault:{signature}", manual=False, force=True, internal=True
+                )
+                unload_ok = bool(code == 200 and res.get("ok"))
+                unload_detail = {
+                    "code": code,
+                    "ok": bool(res.get("ok")),
+                    "state": res.get("state"),
+                    "error": res.get("error"),
+                }
+            except Exception as e:
+                unload_detail = {"ok": False, "error": repr(e)}
+            recovered = False
+            load_detail: Dict[str, Any]
+            try:
+                if not unload_ok:
+                    load_detail = {"ok": False, "skipped": "unload_failed"}
+                elif self._reservation_active():
+                    load_detail = {"ok": False, "skipped": "gpu_reserved"}
+                elif not self.lifecycle_auto_load:
+                    load_detail = {"ok": False, "skipped": "auto_load_disabled"}
+                else:
+                    ok, res = self.load_llm(
+                        reason="cuda_recovery",
+                        timeout=min(self.load_timeout_s, 300.0),
+                        manual=False,
+                        trigger="recovery",
+                        force_reload=True,
+                    )
+                    recovered = bool(ok)
+                    load_detail = {
+                        "ok": bool(ok),
+                        "error": (res.get("error") if isinstance(res, dict) else ""),
+                    }
+            except Exception as e:
+                load_detail = {"ok": False, "error": repr(e)}
+            with self._lock:
+                if recovered:
+                    self.counters["cuda_recoveries"] = int(self.counters.get("cuda_recoveries", 0)) + 1
+                self.last_cuda_recovery = {
+                    "at": now(),
+                    "signature": signature,
+                    "rid": rid,
+                    "unload": unload_detail,
+                    "load": load_detail,
+                    "recovered": recovered,
+                }
+                self._admission_closed = False
+                self._admission_reason = ""
+            if recovered:
+                if self.gate is not None:
+                    try:
+                        self.gate.stats.inc("cuda_recoveries")
+                    except Exception:
+                        pass
+                self._transition(STATE_ACTIVE, "cuda_recovery:ready", owner="llm")
+            else:
+                # Never leave a faulted engine marked ACTIVE unless the tier is
+                # verifiably serving again.
+                tier_ok = bool(self.loaded_tier_key and self._tier_loaded(self.loaded_tier_key))
+                if self.state == STATE_ACTIVE and not tier_ok:
+                    self.loaded_tier_key = None
+                    self.active_since = None
+                    self._transition(STATE_STANDBY, "cuda_recovery_failed", owner="")
+                elif self.state not in (STATE_ACTIVE, STATE_STANDBY):
+                    self._transition(
+                        STATE_ACTIVE if tier_ok else STATE_STANDBY,
+                        "cuda_recovery_failed",
+                        owner="llm" if tier_ok else "",
+                    )
+                else:
+                    self._save_state(force=True)
+            return dict(self.last_cuda_recovery)
+
+    def note_upstream_down(self, reason: str = "") -> None:
+        """Self-heal hook: upstream connection failed and the tier port is closed.
+
+        Drop to STANDBY so the next gate request re-runs the load path instead
+        of failing forever against a dead engine.
+        """
+        if self.state != STATE_ACTIVE or not self.loaded_tier_key:
+            return
+        try:
+            if self._tier_loaded(self.loaded_tier_key):
+                return
+        except Exception:
+            return
+        with self._lock:
+            self.counters["upstream_down_events"] = int(self.counters.get("upstream_down_events", 0)) + 1
+            self.loaded_tier_key = None
+            self.active_since = None
+        self._transition(STATE_STANDBY, f"upstream_down:{str(reason)[:120]}", owner="")
 
     # ------------------------------------------------------------------ idle loop
     def _idle_loop(self) -> None:

@@ -1,13 +1,13 @@
 # U05 · 恢复包说明（可复现冷启动）
 
 工作目录：`D:\project\本地模型管理\round_u05_control_plane_recovery\`
-恢复包根：`recovery\`（16 个文件 + `manifest.sha256`）
+恢复包根：`recovery\`（19 个文件 + `manifest.sha256`；U05.1 新增 Responses 兼容层与应急路径）
 
 ## 1. 包结构
 
 ```
 recovery/
-  manifest.sha256                      # 16 个文件的 SHA256 清单（不含自身）
+  manifest.sha256                      # 19 个文件的 SHA256 清单（不含自身）
   requirements.lock                    # CPython 3.12 / 零第三方 Python 依赖 / PowerShell 5.1+
   run_coordinator_v2.py                # Coordinator 入口
   usage_api.py                         # 19091 只读用量查询 API
@@ -16,7 +16,10 @@ recovery/
     common.py                          # 原子写、port_open、http_json、GPU 查询、心跳、pid_alive
     usage_recorder.py                  # usage_log 23 列；后台单写线程 + 队列 + 批量提交（WAL, synchronous=NORMAL）
     gate_v2.py                         # 19012 内部 Gate + 19000 公共 Gate（1:1 转发、SSE、drain、key 注入）
+    responses_compat.py                # U05.1 重实现：Codex Responses API 适配（custom/namespace/agent_message/SSE）
     coordinator.py                     # 19090 API + idle 状态机 + broker 租约 + 状态持久化 + tier 回滚
+  emergency/
+    emergency_gateway.py               # U05.1 新实现：无状态应急网关（直通 llama-swap，不启停模型）
   scripts/
     launcher_common.ps1                # WMI detached spawn、命名 Mutex、端口/健康探针、Get-DefaultProdRoot
     ONE_CLICK_START.ps1                # 冷启动入口（Coordinator → llama-swap → usage_api → Open WebUI）
@@ -24,6 +27,7 @@ recovery/
     usage_api_start.ps1                # usage_api 幂等启动（-Port / -DbPath）
     llama_swap_start.ps1               # llama-swap v275 幂等 detached 启动（不加载模型）
     ensure_openwebui_3001.ps1          # 复用 E:\openwebui_prod\launch_open_webui.ps1
+    emergency_recover.ps1              # U05.1 新实现：独立应急恢复（不杀健康进程，幂等）
   config/
     orchestrator_prod_p2.template.json # 生产配置模板（{{PROD_ROOT}} / {{SWAP_API_KEY}} / {{OPERATOR_TOKEN}} …）
     llama-swap-prod.template.yaml      # llama-swap 生产模板（4 档、256K、--kv-host-budget auto）
@@ -34,8 +38,11 @@ recovery/
 | 文件 | 作用 |
 |---|---|
 | `tests\run_isolated_tests.py` | 16 项隔离契约测试（动态端口 + mock 后端；不接触生产端口） |
+| `tests\run_u051_tests.py` | 11 项 U05.1 专项测试（Responses / CUDA / usage / 应急路径） |
 | `tests\mock_llama_swap.py` | mock llama-swap + 双 tier Seppia 后端（可注入 503、慢 SSE、4 路并发观测） |
 | `tests\test_prod_config_compat.py` | 真实生产 `orchestrator_prod_p2.json` 脱敏副本只读兼容测试 |
+| `tests\test_real_backend_compat.py` | 隔离控制面连接真实 llama-swap/Seppia 的兼容与接管测试 |
+| `tests\test_responses_compat_unit.py` | Responses API 适配单元测试（6 项） |
 
 ## 2. 依赖锁定
 
@@ -64,10 +71,13 @@ recovery/
 ```powershell
 cd D:\project\本地模型管理\round_u05_control_plane_recovery
 & 'G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe' -B tests\run_isolated_tests.py
+& 'G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe' -B tests\run_u051_tests.py
+& 'G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe' -B tests\test_responses_compat_unit.py
 & 'G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe' -B tests\test_prod_config_compat.py
+& 'G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe' -B tests\test_real_backend_compat.py
 ```
 
-- 通过标准：`RESULT passed=16 failed=0`，`evidence\isolated_test_results.json` 更新；compat 输出 `"ok": true` 且 `"production_ports_untouched": true`。
+- 通过标准：`run_isolated_tests.py` 为 `RESULT passed=16 failed=0`；`run_u051_tests.py` 为 `RESULT passed=11 failed=0`；`test_responses_compat_unit.py` 6/6 PASS；compat 输出 `"ok": true` 且 `"production_ports_untouched": true`；真实后端输出 `"ok": true, loads=0, unloads=0`。
 - 所有测试端口为 127.0.0.1 动态分配；mock 后端；不访问 19000/19012/19090/19013/19091/19151/3001。
 
 ### 4.2 生产部署（**需批准**，见 `U05_SWITCH_AND_ROLLBACK.md`）
@@ -98,14 +108,17 @@ Get-Content manifest.sha256 | ForEach-Object {
 | `config/llama-swap-prod.template.yaml` | `fae96339106da228baf1109aaec1eb884a615ea0b6ae2ed6914606c22a9b2507` |
 | `config/orchestrator_prod_p2.template.json` | `1955dc4759d3475ea35a52e52ca8f05c335f9ca7b5ff03cd1a653c663bc48b97` |
 | `control_plane/__init__.py` | `1548250b549f78ab7e8724a6999fd612f8f09baa372d320c930e15080123817c` |
-| `control_plane/common.py` | `bddc665b4100313e56b771214fa14925b2486aa46afe57aecb70178a0cb9b468` |
-| `control_plane/coordinator.py` | `4344e3721b954553d18678e89ee36b15e6cac7c67fedd00f84473c5059c9d2cc` |
-| `control_plane/gate_v2.py` | `44ef168d73f49716a86a881ce8ec0c75446d1e0707626e06ed9530f9e1c354fa` |
-| `control_plane/usage_recorder.py` | `8302a5b2b84d64ba1c9984466e0d4e259f4eba526170119ff0cdf2602a220f46` |
+| `control_plane/common.py` | `14a32fd681419c5d032d2e31ba6014c36ae63a2a37fd49c2d170070d143372d7` |
+| `control_plane/coordinator.py` | `e88e1ab15ba87c581fe59bd60badcc4f56a9246a1526914f393ed87f0f962ecd` |
+| `control_plane/gate_v2.py` | `c2ce0839da7c2ea4f86c509d8188af968116b23a847085f1fed810995d35f638` |
+| `control_plane/responses_compat.py` | `0ab9238033e62126307a8808b2eabd8f22f1b850d9f9a8ee7b2496fa3d48214d` |
+| `control_plane/usage_recorder.py` | `1fa20ba65a59c0dab13f35980f32800750d467ae62c7bc01e2340064a11a03f9` |
+| `emergency/emergency_gateway.py` | `166ba9670eccc634b812a89146aa05d8d70800a2cc1cb4cb554095227ece44e4` |
 | `requirements.lock` | `3621e5cfec1924c0f22bf4bb18450743cdb49259d1fed875b53b6f09b9041adb` |
 | `run_coordinator_v2.py` | `e431f5562a2a5591114d99493e6e3073250564f74a90f4918071b20b554979fd` |
 | `scripts/ensure_base_services.ps1` | `062b8a9eee22fc3c81904fb02e919f2fc7480fafa26edefbfcac97becd7f2428` |
 | `scripts/ensure_openwebui_3001.ps1` | `a626e731ddd32840a70fd690785cfefbbf068cd240eb0b91a50a7187a6899f18` |
+| `scripts/emergency_recover.ps1` | `ea7de3e7fdba9ffedbdaff3f1043cecc34f0755ac25f0d3a5ea2621092ac3193` |
 | `scripts/launcher_common.ps1` | `7ce2f547b1b2b51c223caf7730b21748bd0570607dd27272f0279b399a070e3d` |
 | `scripts/llama_swap_start.ps1` | `f58e23d29b7fe9aa2850cd800f22ec2e004f025fc40ea5e40859a23fe62fedb8` |
 | `scripts/ONE_CLICK_START.ps1` | `cdff8325a3af8efb8f5bf564b75afaa8a20efd7778e046e62c2cc6474960bcec` |

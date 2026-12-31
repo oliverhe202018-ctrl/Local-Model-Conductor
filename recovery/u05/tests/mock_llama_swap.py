@@ -32,12 +32,21 @@ class ReuseServer(ThreadingHTTPServer):
 
 
 class MockState:
-    def __init__(self, tiers: Dict[str, int], api_key: str, load_delay: float, response_delay: float, stream_delay: float):
+    def __init__(
+        self,
+        tiers: Dict[str, int],
+        api_key: str,
+        load_delay: float,
+        response_delay: float,
+        stream_delay: float,
+        unload_delay: float = 0.0,
+    ):
         self.tiers = tiers
         self.api_key = api_key
         self.load_delay = load_delay
         self.response_delay = response_delay
         self.stream_delay = stream_delay
+        self.unload_delay = unload_delay
         self.lock = threading.RLock()
         self.loaded_model: Optional[str] = None
         self.tier_servers: Dict[str, ThreadingHTTPServer] = {}
@@ -54,6 +63,11 @@ class MockState:
         self.unload_calls = 0
         self.pause_calls = 0
         self.chat_models: List[str] = []
+        # U05.1: Responses API surface + CUDA fault injection
+        self.responses_requests_total = 0
+        self.responses_requests: List[Dict[str, Any]] = []
+        self.responses_sse_completed = 0
+        self.cuda_fail_remaining = 0
 
     def resolve_model(self, model: str) -> str:
         if model in self.tiers:
@@ -121,6 +135,10 @@ class MockState:
                 "keys_seen": list(self.keys_seen[-10:]),
                 "last_request": dict(self.last_request),
                 "chat_models": list(self.chat_models[-20:]),
+                "responses_requests_total": self.responses_requests_total,
+                "responses_sse_completed": self.responses_sse_completed,
+                "cuda_fail_remaining": self.cuda_fail_remaining,
+                "last_responses_request": dict(self.responses_requests[-1]) if self.responses_requests else {},
             }
 
 
@@ -240,6 +258,15 @@ def _make_gateway_handler(state: MockState):
                     state.fail_chat_remaining = int(obj.get("count") or 1)
                 self._json(200, {"ok": True, "fail_chat_remaining": state.fail_chat_remaining})
                 return
+            if path == "/__admin/cuda_fault":
+                try:
+                    obj = json.loads(raw.decode("utf-8") or "{}")
+                except Exception:
+                    obj = {}
+                with state.lock:
+                    state.cuda_fail_remaining = int(obj.get("count") or 1)
+                self._json(200, {"ok": True, "cuda_fail_remaining": state.cuda_fail_remaining})
+                return
             if path == "/api/models/pause":
                 with state.lock:
                     state.paused = True
@@ -255,6 +282,8 @@ def _make_gateway_handler(state: MockState):
                 if not self._check_key():
                     self._json(401, {"error": {"message": "invalid api key"}})
                     return
+                if state.unload_delay > 0:
+                    time.sleep(state.unload_delay)
                 with state.lock:
                     state.unload_calls += 1
                 state.unload_all()
@@ -262,6 +291,9 @@ def _make_gateway_handler(state: MockState):
                 return
             if path == "/v1/chat/completions":
                 self._chat(raw)
+                return
+            if path == "/v1/responses":
+                self._responses(raw)
                 return
             self._json(404, {"error": "not_found"})
 
@@ -291,9 +323,23 @@ def _make_gateway_handler(state: MockState):
                 fail = state.fail_chat_remaining > 0
                 if fail:
                     state.fail_chat_remaining -= 1
+                cuda_fail = (not fail) and state.cuda_fail_remaining > 0
+                if cuda_fail:
+                    state.cuda_fail_remaining -= 1
             try:
                 if fail:
                     self._json(503, {"error": {"message": "mock injected failure", "type": "mock_failure"}})
+                    return
+                if cuda_fail:
+                    self._json(
+                        500,
+                        {
+                            "error": {
+                                "message": "CUDA error: an illegal memory access was encountered (sticky)",
+                                "type": "server_error",
+                            }
+                        },
+                    )
                     return
                 state.ensure_loaded(model)
                 rid = "chatcmpl-mock-" + uuid.uuid4().hex[:12]
@@ -374,7 +420,288 @@ def _make_gateway_handler(state: MockState):
                 with state.lock:
                     state.active_chat = max(0, state.active_chat - 1)
 
+        # ---------------------------------------------------------- /v1/responses
+        def _responses(self, raw: bytes):
+            """Minimal Seppia v0.7.0-like /v1/responses mock.
+
+            Validates the request the same way the live Seppia binary does
+            (rejects custom tools / custom_tool_call / agent_message items) so
+            the isolated tests prove GateV2 really adapted the payload.
+            """
+            if not self._check_key():
+                self._json(401, {"error": {"message": "invalid api key"}})
+                return
+            try:
+                req = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                req = {}
+            with state.lock:
+                state.responses_requests_total += 1
+                state.responses_requests.append(
+                    {
+                        "model": req.get("model"),
+                        "stream": bool(req.get("stream", False)),
+                        "tool_types": [t.get("type") for t in (req.get("tools") or []) if isinstance(t, dict)],
+                        "tool_names": [t.get("name") for t in (req.get("tools") or []) if isinstance(t, dict)],
+                        "input_types": [it.get("type") for it in (req.get("input") or []) if isinstance(it, dict)]
+                        if isinstance(req.get("input"), list)
+                        else ["str"],
+                        "input_len": len(req.get("input") or []),
+                        "has_instructions": bool(req.get("instructions")),
+                    }
+                )
+                cuda_fail = state.cuda_fail_remaining > 0
+                if cuda_fail:
+                    state.cuda_fail_remaining -= 1
+            if cuda_fail:
+                self._json(
+                    500,
+                    {
+                        "error": {
+                            "message": "CUDA error: an illegal memory access was encountered (sticky)",
+                            "type": "server_error",
+                        }
+                    },
+                )
+                return
+            # Seppia-strict validation
+            for t in req.get("tools") or []:
+                if isinstance(t, dict) and t.get("type") != "function":
+                    self._json(
+                        400,
+                        {
+                            "error": {
+                                "message": f"unsupported tool type: {t.get('type')}",
+                                "type": "invalid_request_error",
+                                "param": "tools",
+                                "code": 400,
+                            }
+                        },
+                    )
+                    return
+            inp = req.get("input")
+            if isinstance(inp, list):
+                for it in inp:
+                    if isinstance(it, dict) and it.get("type") not in (
+                        "message",
+                        "function_call",
+                        "function_call_output",
+                        "reasoning",
+                    ):
+                        self._json(
+                            400,
+                            {
+                                "error": {
+                                    "message": f"unsupported input item type: {it.get('type')}",
+                                    "type": "invalid_request_error",
+                                    "param": "input",
+                                    "code": 400,
+                                }
+                            },
+                        )
+                        return
+
+            tool_names = [t.get("name") for t in (req.get("tools") or []) if isinstance(t, dict)]
+            text = _flatten_responses_input(inp)
+            stream = bool(req.get("stream", False))
+            rid = "resp_mock_" + uuid.uuid4().hex[:10]
+            output = []
+            if "PATCH_ME" in text and "apply_patch" in tool_names:
+                patch = "*** Begin Patch\n*** Add File: x.txt\n+hi\n*** End Patch"
+                output.append(
+                    {
+                        "id": "fc_" + uuid.uuid4().hex[:8],
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": "call_" + uuid.uuid4().hex[:12],
+                        "name": "apply_patch",
+                        "arguments": json.dumps({"input": patch}, ensure_ascii=False),
+                    }
+                )
+            elif "CALL_TOOL" in text and tool_names:
+                output.append(
+                    {
+                        "id": "fc_" + uuid.uuid4().hex[:8],
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": "call_" + uuid.uuid4().hex[:12],
+                        "name": tool_names[0],
+                        "arguments": "{}",
+                    }
+                )
+            else:
+                output.append(
+                    {
+                        "id": "msg_" + uuid.uuid4().hex[:8],
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "mock-ok", "annotations": []}],
+                    }
+                )
+            usage = {
+                "input_tokens": 11,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 3,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 14,
+            }
+            if not stream:
+                self._json(
+                    200,
+                    {
+                        "id": rid,
+                        "object": "response",
+                        "created_at": int(time.time()),
+                        "status": "completed",
+                        "model": "qwen4-abliterated-vision-256k",
+                        "output": output,
+                        "usage": usage,
+                    },
+                )
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            seq = 0
+
+            def emit(ev: str, data: Dict[str, Any]):
+                nonlocal seq
+                data = dict(data)
+                data.setdefault("sequence_number", seq)
+                seq += 1
+                payload = (f"event: {ev}\ndata: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8")
+                self.wfile.write(f"{len(payload):X}\r\n".encode("ascii") + payload + b"\r\n")
+                self.wfile.flush()
+                time.sleep(max(0.0, state.stream_delay))
+
+            try:
+                emit("response.created", {"type": "response.created", "response": {"id": rid, "object": "response", "status": "in_progress", "output": []}})
+                emit("response.in_progress", {"type": "response.in_progress", "response": {"id": rid, "object": "response", "status": "in_progress", "output": []}})
+                item = output[0]
+                if item["type"] == "function_call":
+                    emit(
+                        "response.output_item.added",
+                        {
+                            "type": "response.output_item.added",
+                            "output_index": 0,
+                            "item": {
+                                "id": item["id"],
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": item["call_id"],
+                                "name": item["name"],
+                                "arguments": "",
+                            },
+                        },
+                    )
+                    args = item["arguments"]
+                    for i in range(0, len(args), 12):
+                        emit(
+                            "response.function_call_arguments.delta",
+                            {
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": item["id"],
+                                "output_index": 0,
+                                "delta": args[i : i + 12],
+                            },
+                        )
+                    emit(
+                        "response.function_call_arguments.done",
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "item_id": item["id"],
+                            "output_index": 0,
+                            "arguments": args,
+                        },
+                    )
+                    emit("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": item})
+                else:
+                    emit(
+                        "response.output_item.added",
+                        {
+                            "type": "response.output_item.added",
+                            "output_index": 0,
+                            "item": {"id": item["id"], "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                        },
+                    )
+                    emit(
+                        "response.content_part.added",
+                        {
+                            "type": "response.content_part.added",
+                            "item_id": item["id"],
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []},
+                        },
+                    )
+                    emit(
+                        "response.output_text.delta",
+                        {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": "mock-ok"},
+                    )
+                    emit(
+                        "response.output_text.done",
+                        {"type": "response.output_text.done", "item_id": item["id"], "output_index": 0, "content_index": 0, "text": "mock-ok"},
+                    )
+                    emit(
+                        "response.content_part.done",
+                        {
+                            "type": "response.content_part.done",
+                            "item_id": item["id"],
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "mock-ok", "annotations": []},
+                        },
+                    )
+                    emit("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": item})
+                emit(
+                    "response.completed",
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": rid,
+                            "object": "response",
+                            "status": "completed",
+                            "model": "qwen4-abliterated-vision-256k",
+                            "output": output,
+                            "usage": usage,
+                        },
+                    },
+                )
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                with state.lock:
+                    state.responses_sse_completed += 1
+            except Exception:
+                pass
+
     return GatewayHandler
+
+
+def _flatten_responses_input(inp: Any) -> str:
+    if isinstance(inp, str):
+        return inp
+    parts: List[str] = []
+    if isinstance(inp, list):
+        for it in inp:
+            if not isinstance(it, dict):
+                continue
+            if it.get("type") == "message":
+                c = it.get("content")
+                if isinstance(c, str):
+                    parts.append(c)
+                elif isinstance(c, list):
+                    for p in c:
+                        if isinstance(p, dict) and isinstance(p.get("text"), str):
+                            parts.append(p["text"])
+            elif it.get("type") == "function_call":
+                parts.append(str(it.get("arguments") or ""))
+            elif it.get("type") == "function_call_output":
+                parts.append(str(it.get("output") or ""))
+    return "\n".join(parts)
 
 
 def main():
@@ -385,6 +712,7 @@ def main():
     ap.add_argument("--load-delay", type=float, default=0.05)
     ap.add_argument("--response-delay", type=float, default=0.05)
     ap.add_argument("--stream-delay", type=float, default=0.12)
+    ap.add_argument("--unload-delay", type=float, default=0.0)
     args = ap.parse_args()
     tiers: Dict[str, int] = {}
     for item in args.tiers.split(","):
@@ -392,7 +720,7 @@ def main():
             continue
         k, v = item.split("=", 1)
         tiers[k.strip()] = int(v.strip())
-    state = MockState(tiers, args.api_key, args.load_delay, args.response_delay, args.stream_delay)
+    state = MockState(tiers, args.api_key, args.load_delay, args.response_delay, args.stream_delay, args.unload_delay)
     srv = ReuseServer(("127.0.0.1", args.gateway_port), _make_gateway_handler(state))
     print(f"mock_llama_swap up gateway={args.gateway_port} tiers={tiers}", flush=True)
 

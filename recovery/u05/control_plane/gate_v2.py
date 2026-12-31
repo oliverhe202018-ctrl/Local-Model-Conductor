@@ -1,3 +1,8 @@
+"""REIMPLEMENTED_FROM_API_CONTRACT (U05), extended in U05.1.
+
+Not original production source.  U05.1 additions: Codex Responses API
+compatibility, CUDA fault detection, model-alias rewrite, and recorder metrics.
+"""
 from __future__ import annotations
 
 import http.client
@@ -13,6 +18,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .common import append_jsonl, json_bytes, log_line, now, port_open
+from .responses_compat import (
+    ResponsesCompatPlan,
+    ResponsesStreamAdapter,
+    adapt_responses_request,
+    transform_response_json,
+)
 from .usage_recorder import UsageRecorder, extract_usage_from_body
 
 
@@ -33,6 +44,45 @@ CHAT_PATHS = {
     "/v1/responses",
     "/v1/messages",
 }
+
+# Signatures of a CUDA sticky / device-side fault surfaced by the upstream
+# engine (Seppia / llama.cpp) through llama-swap.  Once the device hits one of
+# these the engine process can no longer serve and must be unloaded + reloaded.
+CUDA_FAULT_PATTERNS = (
+    "cuda error",
+    "cudaerror",
+    "cuda_error",
+    "cuda failed",
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "sticky error",
+    "sticky cuda",
+    "cuda sticky",
+    "misaligned address",
+    "cuda out of memory",
+    "an illegal instruction was encountered",
+)
+
+
+def detect_cuda_fault(chunk: bytes, status: int) -> str:
+    """Return the matched CUDA fault signature for an upstream chunk, or ''."""
+    if not chunk:
+        return ""
+    try:
+        text = chunk.decode("utf-8", "replace").lower()
+    except Exception:
+        return ""
+    if "cuda" not in text and "device-side" not in text and "illegal memory" not in text and "sticky" not in text:
+        return ""
+    for pat in CUDA_FAULT_PATTERNS:
+        if pat in text:
+            # Only treat it as an engine fault when it is carried by an error
+            # envelope (HTTP error status, JSON error object or a failed
+            # response event) so model prose about CUDA never triggers recovery.
+            if status >= 400 or '"error"' in text or "response.failed" in text or "error:" in text:
+                return pat
+    return ""
 
 
 class GateStats:
@@ -59,6 +109,7 @@ class GateStats:
         "vision_rejected",
         "responses_compat_adapted",
         "responses_compat_rejected",
+        "model_alias_rewritten",
         "kind_control",
         "kind_metadata",
         "kind_chat",
@@ -173,6 +224,12 @@ class GateV2:
     def stats_snapshot(self) -> Dict[str, int]:
         return self.stats.snapshot()
 
+    def recorder_snapshot(self) -> Dict[str, Any]:
+        try:
+            return self.recorder.snapshot()
+        except Exception as e:  # pragma: no cover - defensive
+            return {"ok": False, "error": repr(e)}
+
     def clocks(self) -> Dict[str, float]:
         return {
             "upstream_connect_timeout_s": self.connect_timeout_s,
@@ -201,6 +258,7 @@ class GateV2:
             "lifecycle": self.coordinator.lifecycle_snapshot(),
             "tier": self.coordinator.current_tier(),
             "loaded_tier": self.coordinator.loaded_tier_snapshot(),
+            "recorder": self.recorder_snapshot(),
         }
         if include_detail:
             out["inflight_detail"] = self.inflight_detail()
@@ -445,6 +503,7 @@ def _make_handler(gate: GateV2):
                         "reserved": ("GPU_RESERVED", "gpu_reserved"),
                         "busy": ("GPU_BUSY_VIDEO", "gpu_busy_video"),
                         "loading": ("GPU_LLM_LOADING", "gpu_llm_loading"),
+                        "unloading": ("GPU_LLM_UNLOADING", "gpu_llm_unloading"),
                     }
                     out_code, out_type = code_map.get(
                         err_code or "loading", ("GPU_UNAVAILABLE", "gpu_unavailable")
@@ -465,7 +524,58 @@ def _make_handler(gate: GateV2):
                 if has_image:
                     gate.stats.inc("vision_requests_forwarded")
 
-            self._proxy(path, kind, body, parsed, alias, stream_req)
+            responses_plan: Optional[ResponsesCompatPlan] = None
+            forward_body: Optional[Dict[str, Any]] = None
+            if path == "/v1/responses" and parsed:
+                adapted_body, responses_plan = adapt_responses_request(parsed)
+                if responses_plan.rejected:
+                    gate.stats.inc("responses_compat_rejected")
+                    gate.record_lifecycle(
+                        "responses_compat_rejected", reason=responses_plan.rejected
+                    )
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": responses_plan.rejected,
+                                "type": "invalid_request_error",
+                                "param": "input",
+                                "code": "responses_compat_rejected",
+                            }
+                        },
+                    )
+                    return
+                if responses_plan.adapted and isinstance(adapted_body, dict):
+                    gate.stats.inc("responses_compat_adapted")
+                    gate.record_lifecycle(
+                        "responses_compat_adapted",
+                        reasons=list(responses_plan.reasons[:24]),
+                        custom_tools=sorted(responses_plan.custom_tool_names),
+                    )
+                    body = json_bytes(adapted_body)
+                    forward_body = adapted_body if isinstance(adapted_body, dict) else None
+
+            # Alias -> active tier model.  Clients (Codex relay, Hermes, Open
+            # WebUI) always address `local-coder`; llama-swap's `local-coder`
+            # alias points at qwen4-35b-256k, NOT at the tier the coordinator
+            # currently serves.  Forwarding the alias verbatim would make
+            # llama-swap swap models behind the coordinator's back, so the
+            # gate rewrites the configured alias to the active tier model.
+            if kind == "chat" and parsed and parsed.get("model"):
+                req_model = str(parsed.get("model") or "")
+                alias_cfg = str(getattr(gate.coordinator, "model_alias", "") or "")
+                if req_model == alias_cfg:
+                    tier = gate.coordinator.current_tier() or {}
+                    tier_model = str(tier.get("model") or "")
+                    if tier_model and tier_model != req_model:
+                        base_obj = dict(forward_body if forward_body is not None else parsed)
+                        base_obj["model"] = tier_model
+                        body = json_bytes(base_obj)
+                        forward_body = base_obj
+                        gate.stats.inc("model_alias_rewritten")
+                        gate.record_lifecycle("model_alias_rewrite", requested=req_model, forwarded=tier_model)
+
+            self._proxy(path, kind, body, parsed, alias, stream_req, responses_plan)
 
         def _proxy(
             self,
@@ -475,6 +585,7 @@ def _make_handler(gate: GateV2):
             parsed: Dict[str, Any],
             alias: str,
             stream_req: bool,
+            plan: Optional[ResponsesCompatPlan] = None,
         ) -> None:
             self._pending_body = body
             rid = secrets.token_hex(8)
@@ -484,6 +595,14 @@ def _make_handler(gate: GateV2):
             if track:
                 gate.begin_request(rid, kind, path)
             gate.record_lifecycle("request_start", rid=rid, kind=kind, path=path)
+
+            stream_adapter: Optional[ResponsesStreamAdapter] = None
+            transform_json = False
+            if path == "/v1/responses" and plan is not None and plan.custom_tool_names:
+                if stream_req:
+                    stream_adapter = ResponsesStreamAdapter(plan)
+                else:
+                    transform_json = True
 
             client = (
                 self.headers.get("X-LLM-Client")
@@ -502,6 +621,28 @@ def _make_handler(gate: GateV2):
             settle_reason = "eof"
             aborted_at: Optional[float] = None
             error_text = ""
+            out_chunked = True
+            fault_reported = False
+
+            def _emit(data: bytes) -> None:
+                nonlocal client_alive, aborted_at
+                if not data or not client_alive:
+                    return
+                try:
+                    if out_chunked:
+                        self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+                    else:
+                        self.wfile.write(data)
+                    self.wfile.flush()
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    OSError,
+                ):
+                    client_alive = False
+                    aborted_at = time.monotonic()
+                    gate.mark_aborted(rid)
 
             try:
                 up_headers = self._upstream_headers()
@@ -522,13 +663,11 @@ def _make_handler(gate: GateV2):
                     status=status,
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                 )
-                if kind == "metadata" and self.command == "GET":
-                    # /v1/models is a normal buffered JSON response.
-                    pass
-                self._send_upstream_headers(resp_obj, stream_req)
+                has_len = resp_obj.length is not None and not stream_req and not transform_json
+                out_chunked = not has_len
+                self._send_upstream_headers(resp_obj, stream_req, force_chunked=transform_json)
                 headers_sent = True
                 deadline = t0 + gate.request_deadline_s
-                is_chunked_out = resp_obj.length is None
                 while True:
                     if time.monotonic() > deadline:
                         settle_reason = "deadline"
@@ -550,41 +689,57 @@ def _make_handler(gate: GateV2):
                         # keep tail where SSE usage / final JSON usually lives
                         keep = 512 * 1024
                         chunks_buf = bytearray(chunks_buf[-keep:] + chunk)
-                    if client_alive:
-                        try:
-                            if is_chunked_out:
-                                self.wfile.write(
-                                    f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n"
-                                )
-                            else:
-                                self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except (
-                            BrokenPipeError,
-                            ConnectionResetError,
-                            ConnectionAbortedError,
-                            OSError,
-                        ):
-                            client_alive = False
-                            aborted_at = time.monotonic()
-                            gate.mark_aborted(rid)
-                            # keep draining upstream in the background of this handler
-                            # up to drain_cap_s so the model call settles cleanly.
+                    if not fault_reported:
+                        sig = detect_cuda_fault(chunk, status)
+                        if sig:
+                            fault_reported = True
+                            gate.stats.inc("cuda_faults")
+                            gate.record_lifecycle("cuda_fault_detected", rid=rid, signature=sig, status=status)
+                            try:
+                                gate.coordinator.begin_cuda_fault(sig, rid)
+                                threading.Thread(
+                                    target=gate.coordinator.run_cuda_recovery,
+                                    args=(sig, rid),
+                                    name="cuda-recovery",
+                                    daemon=True,
+                                ).start()
+                            except Exception as fe:
+                                gate.record_lifecycle("cuda_fault_handler_error", rid=rid, error=repr(fe))
+                    if transform_json:
+                        continue  # buffer; transformed body is sent after EOF
+                    if stream_adapter is not None:
+                        _emit(stream_adapter.feed(chunk))
+                    else:
+                        _emit(chunk)
                     if not client_alive and aborted_at is not None:
                         if time.monotonic() - aborted_at > gate.drain_cap_s:
                             settle_reason = "drain_timeout"
                             break
-                if client_alive and headers_sent and resp_obj.length is None:
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except Exception:
-                        pass
+                if client_alive and headers_sent:
+                    if transform_json:
+                        try:
+                            obj = json.loads(bytes(chunks_buf).decode("utf-8", "replace"))
+                            obj = transform_response_json(obj, plan) if plan is not None else obj
+                            _emit(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+                        except Exception:
+                            _emit(bytes(chunks_buf))
+                    elif stream_adapter is not None:
+                        _emit(stream_adapter.finish())
+                    if out_chunked:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except Exception:
+                            pass
             except Exception as e:
                 error_text = str(e)
                 gate.stats.inc("upstream_error")
                 gate.record_lifecycle("proxy_error", rid=rid, error=repr(e))
                 status = status or 502
+                try:
+                    gate.coordinator.note_upstream_down(error_text)
+                except Exception:
+                    pass
                 if not headers_sent and client_alive:
                     self._send_json(
                         502,
@@ -670,9 +825,11 @@ def _make_handler(gate: GateV2):
             out["Connection"] = "close"
             return out
 
-        def _send_upstream_headers(self, resp: http.client.HTTPResponse, stream_req: bool) -> None:
+        def _send_upstream_headers(
+            self, resp: http.client.HTTPResponse, stream_req: bool, force_chunked: bool = False
+        ) -> None:
             self.send_response_only(resp.status, resp.reason)
-            has_len = resp.length is not None and not stream_req
+            has_len = resp.length is not None and not stream_req and not force_chunked
             for k, v in resp.getheaders():
                 lk = k.lower()
                 if lk in HOP_BY_HOP or lk in ("server", "date"):
