@@ -791,6 +791,20 @@ class Coordinator:
         self.ensuring = True
         self.phase = "LOADING"
         self.last_error = ""
+        # U06 fix: unload parks llama-swap admission with POST /api/models/pause.
+        # A later load must resume admission before the trigger chat, otherwise
+        # llama-swap answers 503 ("inference paused") and the load fails (502).
+        # Best effort: an older llama-swap without the endpoint simply 404s.
+        try:
+            http_json(
+                "POST",
+                f"http://{self.gateway_host}:{self.gateway_port}/api/models/resume",
+                body={},
+                headers=self._gateway_headers(),
+                timeout=5.0,
+            )
+        except Exception:
+            pass
         self._transition(STATE_RELOADING, "ensure_llm" if trigger == "gate" else f"load:{reason}")
         result: Dict[str, Any]
         try:
