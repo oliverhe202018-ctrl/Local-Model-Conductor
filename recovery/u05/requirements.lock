@@ -1,0 +1,9 @@
+# U05 reconstructed control plane dependency lock
+# Runtime: CPython 3.12.x (validated on G:\tools\python\cpython-3.12-windows-x86_64-none\python.exe)
+# Third-party Python packages: NONE (standard library only)
+# PowerShell: Windows PowerShell 5.1+ (validated with powershell.exe)
+# External binaries (reused, not vendored):
+#   - llama-swap v275 (production path from orchestrator config)
+#   - Seppia v0.7.0 (production path from orchestrator config)
+#   - Open WebUI production bootstrap (E:\openwebui_prod)
+python==3.12

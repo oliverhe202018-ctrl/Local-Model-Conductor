@@ -1,0 +1,124 @@
+# U05 recovery template for llama-swap v275.
+# Replace {{PLACEHOLDERS}} before deployment. Never commit a filled copy:
+# swap_api_key is a secret.
+#
+# Production invariants (do not relax without an approved U05 change):
+#   - A0 + Seppia v0.7.0 + --quant kv=seal2 + --kv-host-budget auto
+#   - --ctx 262144 (256K) minimum; Vision, tools, KV cache and NVMe cache kept
+#   - ttl/globalTTL = 0: unload is owned by Coordinator idle lifecycle
+healthCheckTimeout: 300
+logLevel: info
+logTimeFormat: "15:04:05.000"
+logToStdout: "proxy,upstream,http"
+startPort: 19140
+unloadTimeout: 30
+globalTTL: 0
+sendLoadingState: true
+includeAliasesInList: true
+
+apiKeys:
+  - "{{SWAP_API_KEY}}"
+
+models:
+  qwen4-35b-256k:
+    name: "Qwen4 35B-A3B 256K (production default)"
+    description: "Single-GPU exclusive Qwen4 256K tier (ctx 262144)."
+    aliases: ["local-coder", "seppia-qwen4"]
+    cmd: >-
+      "{{SEPPIA_V070_EXE}}"
+      serve "{{A0_MODEL_GGUF}}"
+      --drafter dflash2 --drafter-path "{{DRAFTER_PATH}}"
+      --quant kv=seal2 --embed-host on --vram-budget auto
+      --kv-grow on --kv-host-budget off
+      --kv-disk "{{KV_ROOT}}\round01" --kv-disk-budget 24gb
+      --prefill-chunk 2048
+      --ctx 262144 --port 19140 --model-id qwen4-35b-256k --no-banner
+    proxy: http://127.0.0.1:19140
+    checkEndpoint: /health
+    healthCheckTimeout: 300
+    ttl: 0
+    unloadTimeout: 30
+
+  qwen4-35b-512k:
+    name: "Qwen4 35B-A3B 512K (optional tier)"
+    description: "Single-GPU exclusive Qwen4 512K tier (ctx 524288), dedicated cache."
+    aliases: ["seppia-qwen4-512k"]
+    cmd: >-
+      "{{SEPPIA_V070_EXE}}"
+      serve "{{A0_MODEL_GGUF}}"
+      --drafter dflash2 --drafter-path "{{DRAFTER_PATH}}"
+      --quant kv=seal2 --embed-host on --vram-budget auto
+      --kv-grow on --kv-host-budget off
+      --kv-disk "{{KV_ROOT}}\512" --kv-disk-budget 12gb
+      --prefill-chunk 2048
+      --ctx 524288 --port 19141 --model-id qwen4-35b-512k --no-banner
+    proxy: http://127.0.0.1:19141
+    checkEndpoint: /health
+    healthCheckTimeout: 300
+    ttl: 0
+    unloadTimeout: 30
+
+  qwen4-35b-vision-256k:
+    name: "Qwen4 35B-A3B 256K Vision"
+    description: "Native multimodal 256K tier: INT8 vision, Seal2 KV, DFlash2."
+    aliases: ["seppia-qwen4-vision"]
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      context: 262144
+    cmd: >-
+      "{{SEPPIA_V070_EXE}}"
+      serve "{{A0_MODEL_GGUF}}"
+      --vision "{{MMPROJ_PATH}}"
+      --drafter dflash2 --drafter-path "{{DRAFTER_PATH}}"
+      --quant kv=seal2 --quant vision=int8 --embed-host on --vram-budget auto
+      --kv-grow on --kv-host-budget off
+      --kv-disk "{{VISION_KV_ROOT}}\mm01" --kv-disk-budget 12gb
+      --prefill-chunk 2048
+      --ctx 262144 --port 19150 --model-id qwen4-35b-vision-256k --no-banner
+    proxy: http://127.0.0.1:19150
+    checkEndpoint: /health
+    healthCheckTimeout: 300
+    ttl: 0
+    unloadTimeout: 30
+
+  qwen4-abliterated-vision-256k:
+    name: "Qwen4 Abliterated Vision 256K"
+    description: "SC117 A0 256K tier; INT8 vision, Seal2 KV, DFlash2, kv-host-budget auto."
+    aliases: ["seppia-qwen4-abliterated-vision"]
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      context: 262144
+    cmd: >-
+      "{{SEPPIA_V070_EXE}}"
+      serve "{{A0_ABLITERATED_MODEL_GGUF}}"
+      --vision "{{MMPROJ_PATH}}"
+      --drafter dflash2 --drafter-path "{{DRAFTER_PATH}}"
+      --quant kv=seal2 --quant vision=int8 --embed-host on --vram-budget auto
+      --kv-grow on --kv-host-budget auto
+      --kv-disk "{{VISION_KV_ROOT}}\ablit_vision256k" --kv-disk-budget 12gb
+      --prefill-chunk 2048
+      --ctx 262144 --port 19151 --model-id qwen4-abliterated-vision-256k --no-banner
+    proxy: http://127.0.0.1:19151
+    checkEndpoint: /health
+    healthCheckTimeout: 300
+    ttl: 0
+    unloadTimeout: 30
+
+groups:
+  single-gpu-exclusive:
+    swap: true
+    exclusive: true
+    persistent: false
+    members:
+      - qwen4-35b-256k
+      - qwen4-35b-512k
+      - qwen4-35b-vision-256k
+      - qwen4-abliterated-vision-256k
+
+profiles:
+  profile_qwen4_256k:
+    description: "Route the logical id local-coder to the 256K tier."
+    pins:
+      local-coder: qwen4-35b-256k
